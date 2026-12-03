@@ -1,0 +1,671 @@
+--- a/crates/ui-egui/src/canvas/document_display.rs	2026-12-02 14:46:56.000000000 +0100
++++ b/crates/ui-egui/src/canvas/document_display.rs	2026-12-02 17:34:05.954933985 +0100
+@@ -597,6 +597,7 @@
+     let now = ui.input(|i| i.time);
+     crate::distort_ui::show_in_canvas(app, ui, rect);
+     crate::blur_pins::overlay(app, ui, rect);
++    crate::path_blur::overlay(app, ui, rect, &space.view);
+     let doc = app.session.documents()[host.idx].doc.id;
+     if let Some(shown) = crate::vector_ui::overlay::show_paths(app, ui, rect, doc) {
+         let mods = craft::ui::runtime::pointer::mods(ui.ctx());
+--- a/crates/ui-egui/src/dialogs/blur_pins.rs	2026-12-02 14:46:56.000000000 +0100
++++ b/crates/ui-egui/src/dialogs/blur_pins.rs	2026-12-02 17:34:05.950933949 +0100
+@@ -26,7 +26,7 @@
+ 
+ /// The Blur Gallery filters that open as this workspace.
+ pub fn handles(command: &str) -> bool {
+-    kind_of(command).is_some()
++    kind_of(command).is_some() || command == crate::path_blur::COMMAND
+ }
+ 
+ /// The Blur Gallery kind of `command`; `None` for any other command.
+@@ -46,7 +46,7 @@
+ }
+ 
+ /// The filter's bounds in document pixels: the selection's, else the canvas.
+-fn document_bounds(app: &mut PhotocraftApp) -> Option<[f64; 4]> {
++pub(crate) fn document_bounds(app: &mut PhotocraftApp) -> Option<[f64; 4]> {
+     let (doc, canvas, selection) = app.session.active().map(|st| (st.doc.id, st.doc.bounds(), st.doc.selection.clone()))?;
+     let b = selection.map(|s| app.cached_bounds(u64::MAX - doc.0, &s)).filter(|b| !b.is_empty()).unwrap_or(canvas);
+     Some([f64::from(b.x0), f64::from(b.y0), f64::from(b.x1), f64::from(b.y1)])
+@@ -207,6 +207,7 @@
+     if k <= 1 {
+         return;
+     }
++    crate::path_blur::scale_for_proxy(params, k);
+     let Some(list) = params.get_mut("pins").and_then(Value::as_array_mut) else { return };
+     for pin in list {
+         if let Some(b) = pin.get("blur").and_then(Value::as_f64) {
+--- a/crates/ui-egui/src/dialogs/filter_dialog/rows.rs	2026-12-02 14:46:56.000000000 +0100
++++ b/crates/ui-egui/src/dialogs/filter_dialog/rows.rs	2026-12-02 17:34:05.954933985 +0100
+@@ -70,6 +70,7 @@
+         COLOR_LOOKUP => color_lookup(app, params),
+         REPLACE_COLOR => replace_color(app, params),
+         RADIAL_BLUR => radial_blur(params),
++        crate::path_blur::COMMAND => crate::path_blur::rows(params),
+         _ if crate::blur_pins::handles(command) => {
+             if let Some((kind, bounds, start)) = crate::blur_pins::initial(app, command) {
+                 params.push(crate::blur_pins::blur_row(kind, bounds, start));
+--- a/crates/ui-egui/src/dialogs/path_blur.rs	1970-01-01 00:00:00.000000000 +0000
++++ b/crates/ui-egui/src/dialogs/path_blur.rs	2026-12-02 17:36:37.452263564 +0100
+@@ -0,0 +1,409 @@
++//! Filter › Blur Gallery › Path Blur, edited on the image.
++//!
++//! The engine already takes `paths` (a JSON array of `{points, speed, taper}`, the points as fractions of the filter's
++//! bounds, see `photocraft_algo::BlurPath`). This module is the missing editor: pins drawn over the canvas that can be
++//! clicked in, dragged, selected and deleted, and the dialog row that adds and removes paths.
++//!
++//! - Click on the image: adds a pin to the selected path (between its two nearest pins when the click is on the
++//!   path, else at its end) and selects it.
++//! - Drag a pin: moves it. Right-click or Alt-click a pin: deletes it (a path keeps at least two pins; a path
++//!   reduced below that is removed, unless it is the last path).
++//! - The dialog's Speed and Taper sliders belong to the selected path; selecting another path shows its values.
++//!
++//! Fields: `paths` (Json array, the engine's shape), `selectedPath` and `selectedPoint` (-1 for none), `synced`
++//! (the Speed and Taper last shared between the sliders and the selected path). The overlay reads them from the top
++//! dialog's fields each pass and writes back only what its own edit changed, like `blur_pins`.
++
++use craft::behavior::CanvasView;
++use craft::behavior::kurbo::Point;
++use craft::ui::patterns::form_dialogs::{DialogFields, FieldValue, HostedParamDialog, Param};
++use craft::ui::dialog::StackDialog as _;
++use serde_json::{Value, json};
++
++use crate::PhotocraftApp;
++
++pub const COMMAND: &str = "filter.blurGallery.pathBlur";
++
++/// The engine's cap on paths and on pins per path, so a stray click storm cannot build an enormous payload.
++const MAX_PATHS: usize = 8;
++const MAX_POINTS: usize = 32;
++/// Speed (px) and Taper (0..=100) as the command bounds them.
++const MAX_SPEED: f64 = 500.0;
++
++/// One path as the dialog edits it.
++#[derive(Clone, Debug, PartialEq)]
++pub(crate) struct Path {
++    pub points: Vec<[f64; 2]>,
++    pub speed: f64,
++    pub taper: f64,
++}
++
++/// Everything the overlay and the row share.
++#[derive(Clone, Debug, PartialEq)]
++pub(crate) struct State {
++    pub paths: Vec<Path>,
++    pub path: usize,
++    pub point: Option<usize>,
++}
++
++fn num(v: &Value, key: &str, default: f64) -> f64 {
++    v.get(key).and_then(Value::as_f64).filter(|x| x.is_finite()).unwrap_or(default)
++}
++
++fn clamp01(v: f64) -> f64 {
++    v.clamp(0.0, 1.0)
++}
++
++/// The paths in `fields`, cleaned; `None` while the dialog has not been seeded.
++fn read_paths(fields: &DialogFields) -> Option<Vec<Path>> {
++    let list = match fields.get("paths")? {
++        FieldValue::Json(Value::Array(list)) => list.clone(),
++        FieldValue::List(items) => items
++            .iter()
++            .filter_map(|item| match item {
++                FieldValue::Json(v) => Some(v.clone()),
++                _ => None,
++            })
++            .collect(),
++        _ => return None,
++    };
++    let mut paths = Vec::new();
++    for v in list.iter().take(MAX_PATHS) {
++        let points: Vec<[f64; 2]> = v
++            .get("points")
++            .and_then(Value::as_array)
++            .map(|a| {
++                a.iter()
++                    .filter_map(|p| {
++                        let p = p.as_array()?;
++                        Some([clamp01(p.first()?.as_f64().filter(|x| x.is_finite())?), clamp01(p.get(1)?.as_f64().filter(|x| x.is_finite())?)])
++                    })
++                    .take(MAX_POINTS)
++                    .collect()
++            })
++            .unwrap_or_default();
++        if points.len() >= 2 {
++            paths.push(Path { points, speed: num(v, "speed", 50.0).clamp(0.0, MAX_SPEED), taper: num(v, "taper", 0.0).clamp(0.0, 100.0) });
++        }
++    }
++    (!paths.is_empty()).then_some(paths)
++}
++
++/// The state in `fields`; a dialog that has no paths yet gets the one straight path its flat fields describe (what
++/// the engine would use), so the first pass changes nothing the user can see.
++pub(crate) fn state_of(fields: &DialogFields) -> State {
++    let paths = read_paths(fields).unwrap_or_else(|| {
++        let f = |k: &str, d: f64| fields.number(k).filter(|v| v.is_finite()).unwrap_or(d);
++        vec![Path {
++            points: vec![[clamp01(f("startX", 0.2)), clamp01(f("startY", 0.5))], [clamp01(f("endX", 0.8)), clamp01(f("endY", 0.5))]],
++            speed: f("speed", 50.0).clamp(0.0, MAX_SPEED),
++            taper: f("taper", 0.0).clamp(0.0, 100.0),
++        }]
++    });
++    let path = fields.int("selectedPath").and_then(|i| usize::try_from(i).ok()).filter(|i| *i < paths.len()).unwrap_or(0);
++    let point = fields.int("selectedPoint").and_then(|i| usize::try_from(i).ok()).filter(|i| *i < paths[path].points.len());
++    State { paths, path, point }
++}
++
++/// Gives `set` every field the state maps to. `speed` and `taper` follow the selected path.
++pub(crate) fn write_state(st: &State, mut set: impl FnMut(&'static str, FieldValue)) {
++    let list: Vec<Value> = st.paths.iter().map(|p| json!({"points": p.points, "speed": p.speed, "taper": p.taper})).collect();
++    set("paths", FieldValue::Json(Value::Array(list)));
++    set("selectedPath", FieldValue::Int(st.path as i64));
++    set("selectedPoint", FieldValue::Int(st.point.map_or(-1, |i| i as i64)));
++    let sel = &st.paths[st.path];
++    set("speed", FieldValue::Number(sel.speed));
++    set("taper", FieldValue::Number(sel.taper));
++    set("synced", FieldValue::Json(json!([sel.speed, sel.taper])));
++}
++
++/// The Speed and Taper sliders moved since the last pass: they belong to the selected path.
++fn absorb_sliders(st: &mut State, fields: &DialogFields) {
++    let synced = match fields.get("synced") {
++        Some(FieldValue::Json(Value::Array(a))) if a.len() == 2 => Some((a[0].as_f64().unwrap_or(f64::NAN), a[1].as_f64().unwrap_or(f64::NAN))),
++        _ => None,
++    };
++    let (Some(speed), Some(taper)) = (fields.number("speed"), fields.number("taper")) else { return };
++    if !speed.is_finite() || !taper.is_finite() {
++        return;
++    }
++    // Before the first write the sliders hold the spec's defaults, which the seeded path already took.
++    if let Some((s, t)) = synced
++        && ((speed - s).abs() > 1e-9 || (taper - t).abs() > 1e-9)
++    {
++        let sel = &mut st.paths[st.path];
++        sel.speed = speed.clamp(0.0, MAX_SPEED);
++        sel.taper = taper.clamp(0.0, 100.0);
++    }
++}
++
++/// Deletes pin `j` of path `i`. A path left with fewer than two pins is removed unless it is the only one.
++fn delete_point(st: &mut State, i: usize, j: usize) {
++    if st.paths[i].points.len() > 2 {
++        st.paths[i].points.remove(j);
++        st.path = i;
++        st.point = None;
++    } else if st.paths.len() > 1 {
++        st.paths.remove(i);
++        st.path = st.path.min(st.paths.len() - 1);
++        st.point = None;
++    }
++}
++
++fn distance_to_segment(p: [f64; 2], a: [f64; 2], b: [f64; 2]) -> f64 {
++    let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
++    let len2 = dx * dx + dy * dy;
++    let t = if len2 > 0.0 { (((p[0] - a[0]) * dx + (p[1] - a[1]) * dy) / len2).clamp(0.0, 1.0) } else { 0.0 };
++    ((p[0] - (a[0] + t * dx)).powi(2) + (p[1] - (a[1] + t * dy)).powi(2)).sqrt()
++}
++
++/// Adds a pin at fractions `at` to the selected path: into the segment `at` is closest to when it is within `reach`
++/// (a distance in the same fractions), else at the path's end.
++fn add_point(st: &mut State, at: [f64; 2], reach: f64) {
++    let path = &mut st.paths[st.path];
++    if path.points.len() >= MAX_POINTS {
++        return;
++    }
++    let near = (0..path.points.len() - 1)
++        .map(|k| (k, distance_to_segment(at, path.points[k], path.points[k + 1])))
++        .filter(|(_, d)| *d <= reach)
++        .min_by(|a, b| a.1.total_cmp(&b.1));
++    let index = match near {
++        Some((k, _)) => k + 1,
++        None => path.points.len(),
++    };
++    path.points.insert(index, at);
++    st.point = Some(index);
++}
++
++/// A new straight path under the last one, selected.
++pub(crate) fn add_path(st: &mut State) {
++    if st.paths.len() >= MAX_PATHS {
++        return;
++    }
++    let y = (st.paths.last().and_then(|p| p.points.first()).map_or(0.5, |p| p[1]) + 0.2) % 1.0;
++    let speed = st.paths[st.path].speed;
++    st.paths.push(Path { points: vec![[0.2, y], [0.8, y]], speed, taper: 0.0 });
++    st.path = st.paths.len() - 1;
++    st.point = None;
++}
++
++/// Removes the selected path (the last one stays).
++pub(crate) fn remove_path(st: &mut State) {
++    if st.paths.len() > 1 {
++        st.paths.remove(st.path);
++        st.path = st.path.min(st.paths.len() - 1);
++        st.point = None;
++    }
++}
++
++/// Drops the path rows the spec lists for the flat form (start and end), which the pins replace, and adds the row
++/// with the path buttons.
++pub(crate) fn rows(params: &mut Vec<Param>) {
++    params.retain(|p| !matches!(&*p.key, "startX" | "startY" | "endX" | "endY"));
++    params.push(Param::custom("pathButtons", tl!("Paths"), |ui, fields, _cx| {
++        let mut st = state_of(fields);
++        let before = st.clone();
++        let response = ui
++            .horizontal_wrapped(|ui| {
++                if ui.button(tl!("New Path")).clicked() {
++                    add_path(&mut st);
++                }
++                if ui.button(tl!("Delete Path")).clicked() {
++                    remove_path(&mut st);
++                }
++                if ui.add_enabled(st.point.is_some(), egui::Button::new(tl!("Delete Pin"))).clicked()
++                    && let Some(j) = st.point
++                {
++                    let i = st.path;
++                    delete_point(&mut st, i, j);
++                }
++                ui.label(format!("{} {}/{}", tl!("Path"), st.path + 1, st.paths.len()));
++            })
++            .response;
++        absorb_sliders(&mut st, fields);
++        if st != before || !fields.contains("paths") || !fields.contains("synced") {
++            write_state(&st, |k, v| fields.set(k, v));
++        }
++        let hint = tl!("Click the image to add pins, drag pins to move them, right-click a pin to delete it.");
++        ui.add(egui::Label::new(egui::RichText::new(hint).weak().small()).wrap());
++        response
++    }));
++}
++
++/// The pins over the canvas while the Path Blur dialog is the top dialog; called among the canvas body's controls with
++/// the canvas's rect and view.
++pub(crate) fn overlay(app: &mut PhotocraftApp, ui: &mut egui::Ui, at: egui::Rect, view: &CanvasView) {
++    let top = app.framework.dialogs.stack().top();
++    let is_path_blur = app.framework.dialogs.get::<HostedParamDialog>().filter(|d| Some(d.id()) == top).and_then(|d| d.key()).is_some_and(|k| k == COMMAND);
++    if !is_path_blur {
++        return;
++    }
++    let Some(bounds) = crate::blur_pins::document_bounds(app) else { return };
++    let Some(dialog) = app.framework.dialogs.get_mut::<HostedParamDialog>() else { return };
++    let mut st = state_of(dialog.fields());
++    let seeded = dialog.fields().contains("paths") && dialog.fields().contains("synced");
++    let before = st.clone();
++    absorb_sliders(&mut st, dialog.fields());
++
++    let (bw, bh) = ((bounds[2] - bounds[0]).max(1.0), (bounds[3] - bounds[1]).max(1.0));
++    let to_screen = |p: [f64; 2]| view.to_screen(Point::new(bounds[0] + p[0] * bw, bounds[1] + p[1] * bh));
++    let to_frac = |pos: egui::Pos2| {
++        let d = view.to_doc(pos);
++        [clamp01((d.x - bounds[0]) / bw), clamp01((d.y - bounds[1]) / bh)]
++    };
++    // 10 screen points in fractions of the bounds, for "the click is on the path".
++    let reach = view.unmap_vec(egui::vec2(10.0, 0.0)).hypot() / bw.min(bh);
++
++    ui.scope_builder(egui::UiBuilder::new().max_rect(at), |ui| {
++        // The canvas behind the pins first, so a pin (registered later) takes a press over it.
++        let background = ui.interact(at, egui::Id::unique("pb-canvas"), egui::Sense::click());
++        if background.clicked()
++            && let Some(pos) = background.interact_pointer_pos()
++        {
++            add_point(&mut st, to_frac(pos), reach);
++        }
++        let alt = ui.input(|i| i.modifiers.alt);
++        let mut remove: Option<(usize, usize)> = None;
++        for (i, path) in st.paths.clone().iter().enumerate() {
++            for (j, p) in path.points.iter().enumerate() {
++                let centre = to_screen(*p);
++                let hit = egui::Rect::from_center_size(centre, egui::vec2(24.0, 24.0));
++                let r = ui.interact(hit, egui::Id::unique(("pb-pin", i, j)), egui::Sense::click_and_drag());
++                if r.drag_started() || r.clicked() {
++                    st.path = i;
++                    st.point = Some(j);
++                }
++                if r.dragged()
++                    && let Some(pos) = r.interact_pointer_pos()
++                {
++                    st.paths[i].points[j] = to_frac(pos);
++                }
++                if r.secondary_clicked() || (r.clicked() && alt) {
++                    remove = Some((i, j));
++                }
++            }
++        }
++        if let Some((i, j)) = remove {
++            delete_point(&mut st, i, j);
++        }
++        paint(ui, &st, &to_screen);
++    });
++
++    if st != before || !seeded {
++        write_state(&st, |k, v| dialog.set_field(k, v));
++    }
++}
++
++/// The paths as lines with their pins; the selected path is white, the others grey, the selected pin blue.
++fn paint(ui: &egui::Ui, st: &State, to_screen: &dyn Fn([f64; 2]) -> egui::Pos2) {
++    let painter = ui.painter();
++    for (i, path) in st.paths.iter().enumerate() {
++        let selected = i == st.path;
++        let line: Vec<egui::Pos2> = path.points.iter().map(|p| to_screen(*p)).collect();
++        painter.add(egui::Shape::line(line.clone(), egui::Stroke::new(3.5, egui::Color32::from_black_alpha(150))));
++        painter.add(egui::Shape::line(line.clone(), egui::Stroke::new(1.5, if selected { egui::Color32::WHITE } else { egui::Color32::from_gray(190) })));
++        // An arrowhead at the end shows the direction Taper fades toward.
++        if let [.., a, b] = line.as_slice() {
++            let d = (*b - *a).normalized();
++            if d.is_finite() {
++                let n = egui::vec2(-d.y, d.x);
++                let tip = *b + d * 4.0;
++                let arrow = vec![tip, *b - d * 8.0 + n * 6.0, *b - d * 8.0 - n * 6.0];
++                painter.add(egui::Shape::convex_polygon(arrow, egui::Color32::WHITE, egui::Stroke::new(1.0, egui::Color32::BLACK)));
++            }
++        }
++        for (j, p) in line.iter().enumerate() {
++            let on = selected && st.point == Some(j);
++            let fill = if on {
++                egui::Color32::from_rgb(0x1f, 0x6f, 0xeb)
++            } else if j == 0 {
++                egui::Color32::from_rgb(0x2e, 0xa0, 0x43)
++            } else if selected {
++                egui::Color32::WHITE
++            } else {
++                egui::Color32::from_gray(150)
++            };
++            painter.circle(*p, if on { 7.5 } else { 6.0 }, fill, egui::Stroke::new(2.0, egui::Color32::BLACK));
++        }
++    }
++}
++
++/// Preview proxies run at 1/`k` of the document: each path's pixel Speed scales with them.
++pub fn scale_for_proxy(params: &mut Value, k: u32) {
++    if k <= 1 {
++        return;
++    }
++    if let Some(list) = params.get_mut("paths").and_then(Value::as_array_mut) {
++        for path in list {
++            if let Some(s) = path.get("speed").and_then(Value::as_f64) {
++                path["speed"] = json!(s / f64::from(k));
++            }
++        }
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    fn st() -> State {
++        State { paths: vec![Path { points: vec![[0.2, 0.5], [0.8, 0.5]], speed: 50.0, taper: 0.0 }], path: 0, point: None }
++    }
++
++    #[test]
++    fn a_click_on_the_path_inserts_between_its_pins_and_elsewhere_appends() {
++        let mut s = st();
++        add_point(&mut s, [0.5, 0.51], 0.05);
++        assert_eq!(s.paths[0].points.len(), 3);
++        assert_eq!(s.paths[0].points[1], [0.5, 0.51]);
++        assert_eq!(s.point, Some(1));
++        add_point(&mut s, [0.9, 0.1], 0.05);
++        assert_eq!(s.paths[0].points[3], [0.9, 0.1]);
++    }
++
++    #[test]
++    fn the_last_path_keeps_two_pins_and_a_short_path_goes() {
++        let mut s = st();
++        delete_point(&mut s, 0, 0);
++        assert_eq!(s.paths[0].points.len(), 2, "the only path stays whole");
++        add_path(&mut s);
++        assert_eq!(s.paths.len(), 2);
++        delete_point(&mut s, 1, 0);
++        assert_eq!(s.paths.len(), 1);
++        assert_eq!(s.path, 0);
++    }
++
++    #[test]
++    fn state_round_trips_through_the_dialog_fields() {
++        let mut s = st();
++        add_path(&mut s);
++        s.paths[1].speed = 120.0;
++        let mut fields = DialogFields::new();
++        write_state(&s, |k, v| fields.set(k, v));
++        assert_eq!(state_of(&fields), s);
++        // Moving the Speed slider changes the selected path only.
++        fields.set("speed", FieldValue::Number(80.0));
++        let mut again = state_of(&fields);
++        absorb_sliders(&mut again, &fields);
++        assert_eq!(again.paths[1].speed, 80.0);
++        assert_eq!(again.paths[0].speed, 50.0);
++    }
++
++    #[test]
++    fn an_unseeded_dialog_reads_the_flat_form() {
++        let mut fields = DialogFields::new();
++        fields.set("startX", FieldValue::Number(0.1));
++        fields.set("endY", FieldValue::Number(0.9));
++        fields.set("speed", FieldValue::Number(33.0));
++        let s = state_of(&fields);
++        assert_eq!((s.paths.len(), s.paths[0].points[0][0], s.paths[0].points[1][1], s.paths[0].speed), (1, 0.1, 0.9, 33.0));
++    }
++
++    #[test]
++    fn proxies_scale_the_speeds() {
++        let mut p = json!({"paths": [{"points": [[0.0, 0.0], [1.0, 1.0]], "speed": 100.0, "taper": 0.0}]});
++        scale_for_proxy(&mut p, 4);
++        assert_eq!(p["paths"][0]["speed"], json!(25.0));
++    }
++}
+--- a/crates/ui-egui/src/dialogs.rs	2026-12-02 14:46:56.000000000 +0100
++++ b/crates/ui-egui/src/dialogs.rs	2026-12-02 17:34:05.950933949 +0100
+@@ -794,6 +794,7 @@
+ pub(crate) mod bitmap_dialog;
+ pub mod blend_options;
+ pub mod blur_pins;
++pub mod path_blur;
+ pub mod brush_preset_dialog;
+ pub mod caf_ui;
+ #[cfg(test)]
+--- a/crates/ui-egui/src/file_dialog.rs	2026-12-02 14:46:56.000000000 +0100
++++ b/crates/ui-egui/src/file_dialog.rs	2026-12-02 17:34:41.871254838 +0100
+@@ -357,7 +357,17 @@
+         title: Option<String>,
+         then: impl FnOnce(&mut Self, Vec<PickedFile>) -> Result<Value, String> + 'static,
+     ) -> Result<Value, String> {
+-        let request = self.open_file_request(PickKind::OpenMany, title, &[]);
++        self.pick_files_bytes_filtered(title, &[], then)
++    }
++
++    /// [`Self::pick_files_bytes`] with a platform-native extension filter (desktop and web).
++    pub(crate) fn pick_files_bytes_filtered(
++        &mut self,
++        title: Option<String>,
++        extensions: &[&str],
++        then: impl FnOnce(&mut Self, Vec<PickedFile>) -> Result<Value, String> + 'static,
++    ) -> Result<Value, String> {
++        let request = self.open_file_request(PickKind::OpenMany, title, extensions);
+         self.ask_file(request, move |app, picked| {
+             let files = picked_files(picked)?;
+             then(app, files)
+--- a/crates/ui-egui/src/lib.rs	2026-12-02 14:46:56.000000000 +0100
++++ b/crates/ui-egui/src/lib.rs	2026-12-02 17:34:05.954933985 +0100
+@@ -129,6 +129,7 @@
+ pub use dialogs::adjust_preview;
+ pub(crate) use dialogs::bitmap_dialog;
+ pub use dialogs::blur_pins;
++pub use dialogs::path_blur;
+ pub use dialogs::brush_preset_dialog;
+ pub use dialogs::caf_ui;
+ use dialogs::camera_raw_gpu;
+--- a/crates/ui-egui/src/menu_catalog.rs	2026-12-02 14:46:56.000000000 +0100
++++ b/crates/ui-egui/src/menu_catalog.rs	2026-12-02 17:34:41.871254838 +0100
+@@ -513,6 +513,8 @@
+     (&["Type", "OpenType", "Stylistic Sets"], "Set 19", None, "type.openType.stylisticSets.set19"),
+     (&["Type", "OpenType", "Stylistic Sets"], "Set 20", None, "type.openType.stylisticSets.set20"),
+     (&["Type"], "---", None, "---"),
++    (&["Type"], "Import Font…", None, "type.importFont"),
++    (&["Type"], "---", None, "---"),
+     (&["Type"], "Create Work Path", None, "type.createWorkPath"),
+     (&["Type"], "Convert to Shape", None, "type.convertToShape"),
+     (&["Type"], "---", None, "---"),
+--- a/crates/ui-egui/src/menus/parity.rs	2026-12-02 14:46:56.000000000 +0100
++++ b/crates/ui-egui/src/menus/parity.rs	2026-12-02 17:34:41.871254838 +0100
+@@ -15,7 +15,7 @@
+ /// load. [`is_live`] also counts a dozen desktop-only sources; those make an item live in the menu,
+ /// not headless. Without a mark, an id the desktop serves as a panel, workspace or pointer tool is
+ /// `no` with `reach: window` ([`desktop_window`]); any other is `unknown`.
+-pub const HEADLESS: &[(&str, &str, &str, &str)] = &[];
++pub const HEADLESS: &[(&str, &str, &str, &str)] = &[("type.importFont", "no", "os", "opens the system file picker for font files")];
+ 
+ /// Why a non-engine id needs a desktop window, when the desktop serves it as a panel, a workspace
+ /// or a pointer tool.
+--- a/crates/ui-egui/src/menus/view_cmds/dispatch.rs	2026-12-02 14:46:56.000000000 +0100
++++ b/crates/ui-egui/src/menus/view_cmds/dispatch.rs	2026-12-02 17:34:41.871254838 +0100
+@@ -74,6 +74,7 @@
+         return arrange_command(k).is_some();
+     }
+     PANEL_IDS.contains(&id)
++        || id == crate::text::user_fonts::COMMAND
+         || is_context_task_bar(id)
+         || is_options_bar(id)
+         || matches!(
+@@ -283,6 +284,9 @@
+     if id == "view.actualSize" {
+         return Some(super::actual_size::invoke(app, ctx, params));
+     }
++    if id == crate::text::user_fonts::COMMAND {
++        return Some(crate::text::user_fonts::import(app, ctx));
++    }
+     if let Some(result) = crate::panel_docking::command(app, id, params) {
+         return Some(result);
+     }
+--- a/crates/ui-egui/src/text/user_fonts.rs	1970-01-01 00:00:00.000000000 +0000
++++ b/crates/ui-egui/src/text/user_fonts.rs	2026-12-02 18:47:12.289138206 +0100
+@@ -0,0 +1,118 @@
++//! Type › Import Font…: the user picks font files (TTF, OTF, TTC, OTC) and the app registers them for documents at once,
++//! so type layers can use them without the font being installed in the system (on Android the picker hands over the
++//! bytes, so no "all files access" is needed).
++//!
++//! A copy of each imported font also goes to the user's font folder when one is known, so the next start finds it:
++//! `PHOTOCRAFT_USER_FONTS_DIR` when set (an Android shell should point it at the app's own files directory, which it
++//! also scans), else the platform's per-user font folder. A copy that cannot be written is skipped: the font still
++//! works for this session.
++
++use std::path::PathBuf;
++
++use serde_json::{Value, json};
++
++use crate::PhotocraftApp;
++
++pub(crate) const COMMAND: &str = "type.importFont";
++const EXTENSIONS: &[&str] = &["ttf", "otf", "ttc", "otc"];
++
++/// Whether `bytes` start like an sfnt font or a collection.
++fn is_font(bytes: &[u8]) -> bool {
++    matches!(bytes.get(..4), Some([0x00, 0x01, 0x00, 0x00] | b"OTTO" | b"true" | b"ttcf"))
++}
++
++/// The file name of `path` without its folder and extension: the family `served_fonts::install` expects layers to ask for
++/// (a font whose family differs still registers; only the redraw of layers waiting for it then needs a re-open).
++fn family_guess(path: &str) -> String {
++    let name = path.rsplit(['/', '\\']).next().unwrap_or(path);
++    name.rsplit_once('.').map_or(name, |(stem, _)| stem).to_owned()
++}
++
++/// The folder imported fonts are copied to, when one is known.
++#[cfg(not(target_arch = "wasm32"))]
++fn user_fonts_dir() -> Option<PathBuf> {
++    if let Some(dir) = std::env::var_os("PHOTOCRAFT_USER_FONTS_DIR").filter(|d| !d.is_empty()) {
++        return Some(PathBuf::from(dir));
++    }
++    #[cfg(target_os = "android")]
++    {
++        None
++    }
++    #[cfg(not(target_os = "android"))]
++    {
++        let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).map(PathBuf::from);
++        if cfg!(target_os = "macos") {
++            home.map(|h| h.join("Library/Fonts"))
++        } else if cfg!(target_os = "windows") {
++            std::env::var_os("LOCALAPPDATA").map(|d| PathBuf::from(d).join("Microsoft/Windows/Fonts"))
++        } else {
++            home.map(|h| h.join(".local/share/fonts"))
++        }
++    }
++}
++
++/// Copies `bytes` into the user font folder under the picked file's name, unless it is already there.
++#[cfg(not(target_arch = "wasm32"))]
++fn keep_copy(name: &str, bytes: &[u8]) {
++    let Some(dir) = user_fonts_dir() else { return };
++    let file = name.rsplit(['/', '\\']).next().unwrap_or(name);
++    if file.is_empty() || file.starts_with('.') {
++        return;
++    }
++    let target = dir.join(file);
++    if target.exists() || std::fs::create_dir_all(&dir).is_err() {
++        return;
++    }
++    if let Err(e) = std::fs::write(&target, bytes) {
++        log::warn!("could not keep a copy of the imported font {file:?}: {e}");
++    }
++}
++
++#[cfg(target_arch = "wasm32")]
++fn keep_copy(_name: &str, _bytes: &[u8]) {}
++
++/// Type › Import Font…: asks for font files, registers each and re-renders the type layers waiting for them.
++pub(crate) fn import(app: &mut PhotocraftApp, ctx: &egui::Context) -> Result<Value, String> {
++    let ctx = ctx.clone();
++    app.pick_files_bytes_filtered(Some(tl!("Import Font").to_string()), EXTENSIONS, move |app, files| {
++        let mut delivered = Vec::new();
++        let mut failed = Vec::new();
++        for file in files {
++            match file.read() {
++                Ok((name, bytes)) if is_font(&bytes) => {
++                    keep_copy(&name, &bytes);
++                    delivered.push((family_guess(&name), bytes));
++                }
++                Ok((name, _)) => failed.push(format!("{name}: not a TTF, OTF or font collection")),
++                Err(e) => failed.push(e),
++            }
++        }
++        let imported = delivered.len();
++        super::served_fonts::install(app, &ctx, delivered);
++        if imported == 0 && !failed.is_empty() {
++            return Err(failed.join("\n"));
++        }
++        Ok(json!({"imported": imported, "failed": failed}))
++    })
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn it_tells_fonts_from_other_files() {
++        assert!(is_font(&[0, 1, 0, 0, 9]));
++        assert!(is_font(b"OTTO...."));
++        assert!(is_font(b"ttcf...."));
++        assert!(!is_font(b"\x89PNG"));
++        assert!(!is_font(b"ab"));
++    }
++
++    #[test]
++    fn the_family_guess_is_the_file_stem() {
++        assert_eq!(family_guess("/sdcard/Download/Amiri-Regular.ttf"), "Amiri-Regular");
++        assert_eq!(family_guess(r"C:\fonts\My Font.otf"), "My Font");
++        assert_eq!(family_guess("plain"), "plain");
++    }
++}
+--- a/crates/ui-egui/src/text.rs	2026-12-02 14:46:56.000000000 +0100
++++ b/crates/ui-egui/src/text.rs	2026-12-02 17:34:41.871254838 +0100
+@@ -3,3 +3,4 @@
+ #[cfg(not(target_arch = "wasm32"))]
+ pub(crate) mod installed_fonts;
+ pub mod served_fonts;
++pub(crate) mod user_fonts;
